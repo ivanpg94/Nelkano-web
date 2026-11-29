@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Drupal\nelkano_home\EventSubscriber;
 
 use Drupal\Core\Lock\LockBackendInterface;
+use Drupal\Core\Routing\LocalRedirectResponse;
 use Drupal\Core\Session\AccountProxyInterface;
+use Drupal\nelkano_home\Controller\ProfileController;
 use Drupal\nelkano_home\Service\AccountErasure;
 use Drupal\nelkano_home\Service\AppSessions;
 use Symfony\Component\EventDispatcher\EventSubscriberInterface;
@@ -34,6 +36,12 @@ final class AccountMutationLockSubscriber implements EventSubscriberInterface {
     $body = is_array($body) ? $body : $request->request->all();
     $accepts_spectator_invitation = $route === 'nelkano_home.api_spectator_invitations'
       && ($body['operation'] ?? NULL) === 'accept';
+    $controller = $event->getController();
+    $profile_save = $this->currentUser->isAuthenticated()
+      && is_array($controller) && ($controller[0] ?? NULL) instanceof ProfileController
+      && ($body['form_id'] ?? NULL) === 'nelkano_account_settings_form';
+    $report_upload = $route === 'nelkano_home.api_error_report_create';
+    $presence_update = $route === 'nelkano_home.api_friends_presence';
     $uids = []; $actor = (int) $this->currentUser->id();
     $header = trim((string) $request->headers->get('Authorization', ''));
     if (preg_match('/^Bearer\s+(nkat_[a-f0-9]{64})$/D', $header, $match) && $db->schema()->tableExists('nelkano_app_session')) {
@@ -108,12 +116,18 @@ final class AccountMutationLockSubscriber implements EventSubscriberInterface {
     $held = [];
     // The Android client allows 12 seconds for the response. Let brief account
     // activity finish before rejecting an explicit invitation acceptance.
-    $deadline = microtime(TRUE) + ($accepts_spectator_invitation ? 8 : 3);
+    $interactive = $profile_save || $report_upload || $accepts_spectator_invitation;
+    // Presence expires on its own. Busy heartbeats must not queue ahead of user actions.
+    $deadline = microtime(TRUE) + ($presence_update ? 0 : ($interactive ? 8 : 3));
+    $lock_timed_out = FALSE;
     try {
       foreach ($uids as $uid) {
         $key = AccountErasure::lockKey($uid);
         while (!$this->lock->acquire($key, 300)) {
-          if (microtime(TRUE) >= $deadline) { throw new HttpException(409, 'La cuenta está siendo actualizada. Vuelve a intentarlo.'); }
+          if (microtime(TRUE) >= $deadline) {
+            $lock_timed_out = TRUE;
+            throw new HttpException(409, 'La cuenta está siendo actualizada. Vuelve a intentarlo.');
+          }
           usleep(50000);
         }
         $held[] = $key;
@@ -134,6 +148,24 @@ final class AccountMutationLockSubscriber implements EventSubscriberInterface {
     }
     catch (\Throwable $error) {
       foreach (array_reverse($held) as $key) { $this->lock->release($key); }
+      if ($profile_save && $lock_timed_out) {
+        $english = str_starts_with($request->getPathInfo(), '/en/');
+        $event->setController(static function () use ($english): LocalRedirectResponse {
+          \Drupal::messenger()->addWarning($english
+            ? 'Your account is busy. Enter your changes again and try saving in a few seconds.'
+            : 'La cuenta está ocupada. Vuelve a introducir tus cambios e inténtalo en unos segundos.');
+          return new LocalRedirectResponse($english ? '/en/user' : '/user', 303);
+        });
+        return;
+      }
+      if (($report_upload || $presence_update) && $error instanceof HttpException && $error->getStatusCode() === 409) {
+        $event->setController(static fn (): JsonResponse => new JsonResponse([
+          'ok' => FALSE,
+          'code' => 'account_conflict',
+          'message' => $error->getMessage(),
+        ], 409, ['Cache-Control' => 'no-store']));
+        return;
+      }
       if ($accepts_spectator_invitation && $error instanceof HttpException && $error->getStatusCode() === 409) {
         $event->setController(static fn (): JsonResponse => new JsonResponse([
           'ok' => FALSE,
