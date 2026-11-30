@@ -42,6 +42,7 @@ final class AccountMutationLockSubscriber implements EventSubscriberInterface {
       && ($body['form_id'] ?? NULL) === 'nelkano_account_settings_form';
     $report_upload = $route === 'nelkano_home.api_error_report_create';
     $presence_update = $route === 'nelkano_home.api_friends_presence';
+    $game_mutation = str_starts_with($route, 'nelkano_home.api_game_');
     $uids = []; $actor = (int) $this->currentUser->id();
     $header = trim((string) $request->headers->get('Authorization', ''));
     if (preg_match('/^Bearer\s+(nkat_[a-f0-9]{64})$/D', $header, $match) && $db->schema()->tableExists('nelkano_app_session')) {
@@ -114,24 +115,33 @@ final class AccountMutationLockSubscriber implements EventSubscriberInterface {
     if ($subject instanceof \Drupal\user\UserInterface && (int) $subject->id() > 0) { $uids[(int) $subject->id()] = (int) $subject->id(); }
     sort($uids, SORT_NUMERIC);
     $held = [];
-    // The Android client allows 12 seconds for the response. Let brief account
-    // activity finish before rejecting an explicit invitation acceptance.
-    $interactive = $profile_save || $report_upload || $accepts_spectator_invitation;
+    // Leave room inside the app's 12-second response timeout for the controller.
+    $interactive = $profile_save || $report_upload || $accepts_spectator_invitation
+      || in_array($route, ['nelkano_home.api_game_session_connect', 'nelkano_home.api_game_session_end'], TRUE);
     // Presence expires on its own. Busy heartbeats must not queue ahead of user actions.
     $deadline = microtime(TRUE) + ($presence_update ? 0 : ($interactive ? 8 : 3));
     $lock_timed_out = FALSE;
     try {
-      foreach ($uids as $uid) {
-        $key = AccountErasure::lockKey($uid);
-        while (!$this->lock->acquire($key, 300)) {
-          if (microtime(TRUE) >= $deadline) {
-            $lock_timed_out = TRUE;
-            throw new HttpException(409, 'La cuenta está siendo actualizada. Vuelve a intentarlo.');
+      do {
+        foreach ($uids as $uid) {
+          $key = AccountErasure::lockKey($uid);
+          if (!$this->lock->acquire($key, 300)) {
+            break;
           }
-          usleep(50000);
+          $held[] = $key;
         }
-        $held[] = $key;
-      }
+        if (count($held) === count($uids)) {
+          break;
+        }
+        // While one player is busy, let other requests reach the players we locked.
+        foreach (array_reverse($held) as $key) { $this->lock->release($key); }
+        $held = [];
+        if (microtime(TRUE) >= $deadline) {
+          $lock_timed_out = TRUE;
+          throw new HttpException(409, 'La cuenta está siendo actualizada. Vuelve a intentarlo.');
+        }
+        usleep(50000);
+      } while (TRUE);
       // Identity loaded by an earlier event must not survive a completed deletion.
       \Drupal::entityTypeManager()->getStorage('user')->resetCache($uids);
       foreach ($uids as $uid) {
@@ -158,20 +168,17 @@ final class AccountMutationLockSubscriber implements EventSubscriberInterface {
         });
         return;
       }
-      if (($report_upload || $presence_update) && $error instanceof HttpException && $error->getStatusCode() === 409) {
+      if (($report_upload || $presence_update || $accepts_spectator_invitation || $game_mutation)
+        && $error instanceof HttpException && $error->getStatusCode() === 409) {
+        // Existing game clients retry temporary service failures while connecting.
+        $retryable = $game_mutation && $lock_timed_out;
         $event->setController(static fn (): JsonResponse => new JsonResponse([
           'ok' => FALSE,
-          'code' => 'account_conflict',
+          'code' => $retryable ? 'account_busy' : 'account_conflict',
           'message' => $error->getMessage(),
-        ], 409, ['Cache-Control' => 'no-store']));
-        return;
-      }
-      if ($accepts_spectator_invitation && $error instanceof HttpException && $error->getStatusCode() === 409) {
-        $event->setController(static fn (): JsonResponse => new JsonResponse([
-          'ok' => FALSE,
-          'code' => 'account_conflict',
-          'message' => $error->getMessage(),
-        ], 409, ['Cache-Control' => 'no-store']));
+        ], $retryable ? 503 : 409, $retryable
+          ? ['Cache-Control' => 'no-store', 'Retry-After' => '1']
+          : ['Cache-Control' => 'no-store']));
         return;
       }
       throw $error;
