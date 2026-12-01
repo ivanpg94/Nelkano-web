@@ -1,0 +1,5 @@
+_core:
+  default_config_hash: jV5UjQes0BO9NUD1Pt5Z-IWt-eWDT47MU9GFSdEd0u4
+langcode: en
+password_required: true
+login_destination: /user
