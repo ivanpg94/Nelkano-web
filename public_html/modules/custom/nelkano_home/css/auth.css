@@ -297,6 +297,34 @@
   margin-top: 8px;
 }
 
+.nk-auth-brand .nk-auth-expiry,
+.nk-auth-reset .password-strength,
+.nk-auth-reset .password-confirm-message,
+.nk-auth-reset .password-suggestions {
+  color: var(--nk-text-muted-strong);
+  font-size: var(--nk-text-sm);
+  line-height: 1.45;
+  margin-top: 10px;
+}
+
+.nk-auth-reset .form-type--password + .form-type--password,
+.nk-auth-reset .form-type-password + .form-type-password,
+.nk-auth-reset .form-type--password-confirm > .description,
+.nk-auth-reset .form-type-password-confirm > .description {
+  margin-top: 14px;
+}
+
+.nk-auth-reset .password-strength__meter {
+  background: var(--nk-surface-control-alt);
+  border-radius: 999px;
+  height: 6px;
+  overflow: hidden;
+}
+
+.nk-auth-reset .nk-auth-switch {
+  margin-top: 20px;
+}
+
 @media (max-width: 1100px) {
   .nk-auth-page {
     align-items: start;

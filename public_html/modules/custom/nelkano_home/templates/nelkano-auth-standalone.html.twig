@@ -7,40 +7,57 @@
     <meta name="robots" content="noindex, nofollow">
     <link rel="icon" href="{{ logo_url }}" type="image/png">
     {% include '@nelkano_home/nelkano-theme-init.html.twig' %}
+    {{ asset_placeholders.styles|default('')|raw }}
     <link rel="stylesheet" href="{{ base_css_url }}">
     <link rel="stylesheet" href="{{ header_css_url }}">
     <link rel="stylesheet" href="{{ footer_css_url }}">
     <link rel="stylesheet" href="{{ auth_css_url }}">
     {# Future color-mode toggle script. <script defer src="{{ theme_js_url }}"></script> #}
-    {% include '@nelkano_home/nelkano-analytics.html.twig' %}
+    {% if mode != 'reset' %}
+      {% include '@nelkano_home/nelkano-analytics.html.twig' %}
+    {% endif %}
+    {{ asset_placeholders.scripts|default('')|raw }}
   </head>
   <body>
     {% include '@nelkano_home/nelkano-header.html.twig' %}
     <main class="nk-auth-page nk-auth-{{ mode }}">
       <div class="nk-auth-layout">
         <section class="nk-auth-brand">
-          <p class="nk-auth-kicker">{{ eyebrow }}</p>
+          {% if eyebrow %}<p class="nk-auth-kicker">{{ eyebrow }}</p>{% endif %}
           <h1>{{ auth_title }}</h1>
           <p>{{ subtitle }}</p>
-          <ul class="nk-auth-points" aria-label="{{ language == 'en' ? 'Account benefits' : 'Ventajas de la cuenta' }}">
-            {% for point in auth_points %}
-              <li>{{ point }}</li>
-            {% endfor %}
-          </ul>
+          {% if expires %}
+            <p class="nk-auth-expiry">{{ language == 'en' ? 'Link expires on' : 'El enlace caduca el' }} {{ expires }}.</p>
+          {% endif %}
+          {% if auth_points %}
+            <ul class="nk-auth-points" aria-label="{{ language == 'en' ? 'Account benefits' : 'Ventajas de la cuenta' }}">
+              {% for point in auth_points %}
+                <li>{{ point }}</li>
+              {% endfor %}
+            </ul>
+          {% endif %}
         </section>
 
         <section class="nk-auth-card" aria-label="{{ page_title }}">
           <div class="nk-auth-card-head">
-            <span>{{ form_kicker }}</span>
+            {% if form_kicker %}<span>{{ form_kicker }}</span>{% endif %}
             <h2>{{ page_title }}</h2>
           </div>
           {{ messages|raw }}
           {{ form|raw }}
+          {% if mode == 'reset' %}
+            <div class="nk-auth-switch">
+              <a href="{{ recovery_url }}">{{ language == 'en' ? 'Request a new link' : 'Solicitar otro enlace' }}</a>
+            </div>
+          {% endif %}
         </section>
       </div>
     </main>
-    {% include '@nelkano_home/nelkano-footer.html.twig' %}
-    {% include '@nelkano_home/nelkano-consent-banner.html.twig' %}
+    {% include '@nelkano_home/nelkano-footer.html.twig' with { hide_cookie_settings: mode == 'reset' } %}
+    {% if mode != 'reset' %}
+      {% include '@nelkano_home/nelkano-consent-banner.html.twig' %}
+    {% endif %}
+    {{ asset_placeholders.scripts_bottom|default('')|raw }}
     <script defer src="{{ base_js_url }}"></script>
   </body>
 </html>
