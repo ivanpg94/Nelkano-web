@@ -44,12 +44,7 @@ $altered = $files; $altered['SRC/main.js'] = 'duplicate';
 $reject(fn() => $verifier->verify(Packages::zip($altered)), 'case-insensitive duplicate rejected');
 $altered = $files; $manifest = json_decode($altered['manifest.json'], TRUE); $manifest['version'] = 'latest'; $altered['manifest.json'] = json_encode($manifest);
 $reject(fn() => $verifier->verify(Packages::zip($altered)), 'invalid manifest version rejected');
-// Reserved permissions are checked against the verified signer, never the claimed key alone.
-$capabilityFiles = static function (string $id, array $capabilities) use ($key): array {
-  $testFiles = Packages::files($id, '1.0.0', $key);
-  $manifest = json_decode($testFiles['manifest.json'], TRUE);
-  $manifest['capabilities'] = $capabilities;
-  $testFiles['manifest.json'] = json_encode($manifest, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+$signFiles = static function (array $testFiles) use ($key): array {
   unset($testFiles['signature.json']);
   ksort($testFiles, SORT_STRING);
   $inventory = [];
@@ -63,6 +58,51 @@ $capabilityFiles = static function (string $id, array $capabilities) use ($key):
   ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
   return $testFiles;
 };
+// Reserved permissions are checked against the verified signer, never the claimed key alone.
+$capabilityFiles = static function (string $id, array $capabilities) use ($key, $signFiles): array {
+  $testFiles = Packages::files($id, '1.0.0', $key);
+  $manifest = json_decode($testFiles['manifest.json'], TRUE);
+  $manifest['capabilities'] = $capabilities;
+  $testFiles['manifest.json'] = json_encode($manifest, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+  return $signFiles($testFiles);
+};
+$nativePath = 'engines/example/android-arm64-v8a.zip';
+$nativeBytes = str_repeat('opaque engine bytes', 500000);
+$nativeManifest = json_decode($files['manifest.json'], TRUE);
+$nativeManifest['formatVersion'] = 2;
+$nativeManifest['capabilities'][] = 'native.execute';
+$nativeDescriptor = ['name' => 'Fixture', 'systems' => [['extensions' => ['.elf'], 'id' => 'fixture', 'name' => 'Fixture']]];
+$nativeManifest['nativeEngines'] = [[
+  'id' => 'example', 'releaseCode' => 1, 'protocolVersion' => 1, 'abiVersion' => 1,
+  'contractSha256' => hash('sha256', json_encode($nativeDescriptor, JSON_UNESCAPED_SLASHES)),
+  'descriptor' => $nativeDescriptor,
+  'artifacts' => [[
+    'target' => 'android-arm64-v8a', 'path' => $nativePath, 'runtime' => 'host-worker-v1',
+    'entryPoint' => 'engine.so', 'size' => strlen($nativeBytes), 'sha256' => hash('sha256', $nativeBytes),
+  ]],
+]];
+$nativeFiles = static function (array $manifest) use ($files, $nativePath, $nativeBytes, $signFiles): array {
+  $signed = $signFiles([
+    'manifest.json' => json_encode($manifest, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR),
+    'src/main.js' => $files['src/main.js'], $nativePath => $nativeBytes,
+  ]);
+  return ['manifest.json' => $signed['manifest.json'], 'signature.json' => $signed['signature.json']] + $signed;
+};
+$signedNative = $nativeFiles($nativeManifest);
+$check($verifier->verify(Packages::zip($signedNative, FALSE))['id'] === 'example.catalog', 'signed v2 accepts a native artifact larger than 8 MiB');
+$reject(fn() => $verifier->verify(Packages::zip($signedNative)), 'compressed v2 outer ZIP rejected');
+$bad = $signedNative;
+$bad[$nativePath][0] = 'X';
+$reject(fn() => $verifier->verify(Packages::zip($bad, FALSE)), 'changed v2 artifact bytes rejected');
+$bad = $nativeManifest;
+$bad['nativeEngines'][0]['artifacts'][0]['sha256'] = str_repeat('0', 64);
+$reject(fn() => $verifier->verify(Packages::zip($nativeFiles($bad), FALSE)), 'signed v2 artifact with mismatched manifest hash rejected');
+$bad = $nativeManifest;
+$bad['capabilities'] = ['library.read'];
+$reject(fn() => $verifier->verify(Packages::zip($nativeFiles($bad), FALSE)), 'signed v2 native artifact without native permission rejected');
+$bad = $nativeManifest;
+$bad['formatVersion'] = 1;
+$reject(fn() => $verifier->verify(Packages::zip($nativeFiles($bad), FALSE)), 'native artifact cannot use the v1 envelope');
 $reject(fn() => $verifier->verify(Packages::zip($capabilityFiles('nelkano.error-reports', ['error-reports.send']))),
   'valid signature from another author cannot request reserved reports capability');
 $reject(fn() => $verifier->verify(Packages::zip($capabilityFiles('example.other-module', ['error-reports.send']))),

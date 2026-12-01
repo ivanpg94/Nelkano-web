@@ -19,19 +19,20 @@ final class FakeDownloadClient implements DownloadClientInterface {
 }
 
 final class Packages {
-  public static function zip(array $files): string {
+  public static function zip(array $files, bool $compress = TRUE): string {
     $local = '';
     $central = '';
     $offset = 0;
+    $method = $compress ? 8 : 0;
     foreach ($files as $path => $data) {
-      $packed = gzdeflate($data);
+      $packed = $compress ? gzdeflate($data) : $data;
       $crc = crc32($data);
       $size = strlen($data);
       $length = strlen($packed);
       $name_size = strlen($path);
-      $header = pack('VvvvvvVVVvv', 0x04034b50, 20, 0, 8, 0, 33, $crc, $length, $size, $name_size, 0);
+      $header = pack('VvvvvvVVVvv', 0x04034b50, 20, 0, $method, 0, 33, $crc, $length, $size, $name_size, 0);
       $local .= $header . $path . $packed;
-      $central .= pack('VvvvvvvVVVvvvvvVV', 0x02014b50, 20, 20, 0, 8, 0, 33, $crc, $length, $size, $name_size, 0, 0, 0, 0, 0, $offset) . $path;
+      $central .= pack('VvvvvvvVVVvvvvvVV', 0x02014b50, 20, 20, 0, $method, 0, 33, $crc, $length, $size, $name_size, 0, 0, 0, 0, 0, $offset) . $path;
       $offset += strlen($header) + $name_size + $length;
     }
     return $local . $central . pack('VvvvvVVv', 0x06054b50, 0, 0, count($files), count($files), strlen($central), strlen($local), 0);

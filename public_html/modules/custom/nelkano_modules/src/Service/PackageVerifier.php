@@ -7,12 +7,13 @@ namespace Drupal\nelkano_modules\Service;
 /**
  * Verifies the SDK's bounded ZIP format and Ed25519 signature without extraction.
  *
- * Wire contract: SDK tooling package.mjs/zip.mjs, format 1, SDK 0.1.0/0.2.0.
+ * Wire contract: SDK tooling package.mjs/package-v2.mjs, formats 1 and 2.
  * Package authenticity is distinct from endorsement or publisher identity.
  */
 final class PackageVerifier {
   public const MAX_ARCHIVE = 33554432;
   private const MAX_FILE = 8388608;
+  private const MAX_NATIVE_METADATA = 131072;
   // Same product trust anchor as SDK tooling/private-package-access.mjs.
   private const REPORT_AUTHOR_SHA256 = 'd678dfc43349f1cf71d3bd98019c94655768685ff2b6163e5163d1b3a69df4a1';
   // Public SDK capabilities: accepting a package does not grant runtime permissions.
@@ -207,6 +208,67 @@ final class PackageVerifier {
       foreach ($skin['icons'] ?? [] as $file) { $this->require(str_ends_with($file, '.png')); }
     }
   }
+  /** Match the declared native inventory to the bytes already verified in the outer ZIP. */
+  private function nativeArtifacts(array $manifest, array $files): array {
+    $engines = $manifest['nativeEngines'] ?? [];
+    $this->require(is_array($engines) && array_is_list($engines));
+    if ($manifest['formatVersion'] === 1) {
+      $this->require($engines === []);
+      return [];
+    }
+    $this->require(count($engines) >= 1 && count($engines) <= 16
+      && in_array('native.execute', $manifest['capabilities'], TRUE));
+    $hex = static fn($value): bool => is_string($value) && (bool) preg_match('/^[a-f0-9]{64}$/D', $value);
+    $paths = [];
+    $engine_ids = [];
+    foreach ($engines as $engine) {
+      $this->require(is_array($engine));
+      $id = $engine['id'] ?? NULL;
+      $release_code = $engine['releaseCode'] ?? NULL;
+      $artifacts = $engine['artifacts'] ?? NULL;
+      $this->require(is_string($id) && preg_match('/^[a-z][a-z0-9-]{0,63}$/D', $id) && !isset($engine_ids[$id])
+        && is_int($release_code) && $release_code > 0 && $release_code <= 2147483647
+        && ($engine['protocolVersion'] ?? NULL) === 1 && ($engine['abiVersion'] ?? NULL) === 1
+        && $hex($engine['contractSha256'] ?? NULL) && is_array($engine['descriptor'] ?? NULL)
+        && is_array($artifacts) && array_is_list($artifacts) && count($artifacts) >= 1 && count($artifacts) <= 3);
+      $engine_ids[$id] = TRUE;
+      $targets = [];
+      foreach ($artifacts as $artifact) {
+        $this->require(is_array($artifact));
+        $target = $artifact['target'] ?? NULL;
+        $this->require(in_array($target, ['android-arm64-v8a', 'windows-x86_64', 'linux-x86_64'], TRUE)
+          && !isset($targets[$target]));
+        $targets[$target] = TRUE;
+        $runtime = $artifact['runtime'] ?? '';
+        $this->require(is_string($runtime) && strlen($runtime) <= 128);
+        $platform = $target === 'android-arm64-v8a' ? 'android' : 'jvm-desktop';
+        $suffix = $platform === 'android' && $runtime !== 'host-worker-v1' ? 'apk' : 'zip';
+        $path = "engines/$id/$target.$suffix";
+        $size = $artifact['size'] ?? NULL;
+        $sha256 = $artifact['sha256'] ?? NULL;
+        $this->require(in_array($platform, $manifest['platforms'], TRUE) && ($artifact['path'] ?? NULL) === $path
+          && isset($files[$path]) && is_int($size) && $size > 0 && $size === $files[$path]['size']
+          && $hex($sha256) && hash_equals($files[$path]['sha256'], $sha256));
+        if ($suffix === 'apk') {
+          $package_id = $artifact['packageId'] ?? NULL;
+          $service = $artifact['service'] ?? NULL;
+          $this->require(is_string($package_id) && strlen($package_id) <= 240
+            && preg_match('/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/D', $package_id)
+            && is_string($service) && strlen($service) <= 256 && preg_match('/^\.?[a-zA-Z_][a-zA-Z0-9_.]*$/D', $service)
+            && $hex($artifact['certificateSha256'] ?? NULL));
+        }
+        else {
+          $entry = $artifact['entryPoint'] ?? NULL;
+          $this->require(is_string($entry) && $this->safe($entry)
+            && str_ends_with($entry, $target === 'windows-x86_64' ? '.dll' : '.so'));
+        }
+        $paths[] = $path;
+      }
+    }
+    $this->require(count($paths) <= 16);
+    return $paths;
+  }
+
   /** No filesystem writes, source execution, dependencies or ZIP64 support. */
   public function verify(string $bytes): array {
     $this->require(strlen($bytes) >= 22 && strlen($bytes) <= self::MAX_ARCHIVE);
@@ -224,6 +286,7 @@ final class PackageVerifier {
     $metadata_bytes = [];
     $files = [];
     $seen = [];
+    $native_format = FALSE;
     for ($i = 0; $i < $count; $i++) {
       $this->require($central + 46 <= $end && $n($central, 4) === 0x02014b50);
       $method = $n($central + 10);
@@ -234,10 +297,14 @@ final class PackageVerifier {
       $this->require($n($central + 8) === 0 && in_array($method, [0, 8], TRUE)
         && $n($central + 30) === 0 && $n($central + 32) === 0
         && $n($central + 34) === 0 && in_array($mode, [0, 0x8000], TRUE)
-        && $name_size > 0 && $central + 46 + $name_size <= $end
-        && $size <= self::MAX_FILE && $packed_size <= self::MAX_ARCHIVE);
+        && $name_size > 0 && $central + 46 + $name_size <= $end && $packed_size <= self::MAX_ARCHIVE);
       $name = substr($bytes, $central + 46, $name_size);
       $this->require($this->safe($name) && !isset($seen[strtolower($name)]));
+      $native_path = $native_format && str_starts_with($name, 'engines/');
+      $this->require($size <= ($native_path ? self::MAX_ARCHIVE : self::MAX_FILE));
+      if ($native_format) {
+        $this->require($method === 0 && ($i !== 1 || $name === 'signature.json'));
+      }
       $seen[strtolower($name)] = TRUE;
       $this->require($n($central + 42, 4) === $local && $local + 30 <= $start
         && $n($local, 4) === 0x04034b50 && $n($local + 6) === 0
@@ -256,6 +323,11 @@ final class PackageVerifier {
       $files[$name] = ['size' => $size, 'sha256' => hash('sha256', $data)];
       if (in_array($name, ['manifest.json', 'signature.json'], TRUE)) {
         $this->require($size <= 262144);
+        if ($i === 0 && $name === 'manifest.json') {
+          $native_format = (json_decode($data, TRUE, 32)['formatVersion'] ?? NULL) === 2;
+          $this->require(!$native_format || $method === 0);
+        }
+        $this->require(!$native_format || $size <= self::MAX_NATIVE_METADATA);
         $metadata_bytes[$name] = $data;
       }
       $local = $data_start + $packed_size;
@@ -271,7 +343,7 @@ final class PackageVerifier {
       throw new \InvalidArgumentException('El manifiesto o la firma del paquete no es válido.');
     }
     $this->require(is_array($manifest) && is_array($signature)
-      && ($manifest['formatVersion'] ?? NULL) === 1
+      && ($manifest['formatVersion'] ?? NULL) === ($native_format ? 2 : 1)
       && in_array($manifest['sdkVersion'] ?? NULL, ['0.1.0', '0.2.0'], TRUE)
       && is_string($manifest['id'] ?? NULL) && strlen($manifest['id']) <= 128
       && preg_match('/^[a-z][a-z0-9]*(\.[a-z][a-z0-9-]*)+$/D', $manifest['id'])
@@ -297,7 +369,7 @@ final class PackageVerifier {
     }
     $this->components($manifest);
     $this->contracts($manifest);
-    $ordered = array_merge(['manifest.json'], $manifest['files']);
+    $ordered = array_merge(['manifest.json'], $manifest['files'], $this->nativeArtifacts($manifest, $files));
     sort($ordered, SORT_STRING);
     $actual = array_keys($files);
     sort($actual, SORT_STRING);
