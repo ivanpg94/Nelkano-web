@@ -4,7 +4,9 @@ namespace Drupal\nelkano_home\Controller;
 
 use Drupal\Core\Controller\ControllerBase;
 use Drupal\Core\Extension\ModuleExtensionList;
+use Drupal\Core\Render\HtmlResponse;
 use Drupal\Core\Routing\LocalRedirectResponse;
+use Drupal\Core\StringTranslation\TranslatableMarkup;
 use Drupal\nelkano_home\Form\NelkanoLoginForm;
 use Drupal\user\UserInterface;
 use Symfony\Component\DependencyInjection\ContainerInterface;
@@ -88,6 +90,52 @@ final class AuthController extends ControllerBase {
     );
   }
 
+  public function renderPasswordReset(array $form, int $uid): Response {
+    $account = $this->entityTypeManager()->getStorage('user')->load($uid);
+    $language = $account?->getPreferredLangcode(FALSE) ?: 'es';
+    $english = $language === 'en';
+    $message = $form['message']['#markup'] ?? NULL;
+    $expires = $message instanceof TranslatableMarkup ? ($message->getArguments()['%expiration_date'] ?? NULL) : NULL;
+    $issued = $form['pass_reset_timeout']['#value'] ?? NULL;
+    if (!$english && $expires && $issued) {
+      $deadline = (int) $issued + (int) $this->config('user.settings')->get('password_reset_timeout');
+      $expires = \Drupal::service('date.formatter')->format($deadline, 'custom', 'd/m/Y \a \l\a\s H:i');
+    }
+    unset($form['message'], $form['help'], $form['pass']['#title']);
+    $form['#attributes']['class'][] = 'nk-auth-form';
+    $form['pass']['pass1']['#title'] = $english ? 'New password' : 'Contraseña nueva';
+    $form['pass']['pass2']['#title'] = $english ? 'Confirm new password' : 'Confirma la contraseña nueva';
+    $form['pass']['#description'] = $english ? 'Use at least eight characters.' : 'Usa al menos ocho caracteres.';
+    $form['actions']['submit']['#value'] = $english ? 'Save new password' : 'Guardar contraseña nueva';
+    if (!$english && isset($form['pass']['#attached']['drupalSettings']['password'])) {
+      $form['pass']['#attached']['drupalSettings']['password'] = [
+        'confirmTitle' => '¿Coinciden las contraseñas?',
+        'confirmSuccess' => 'Sí',
+        'confirmFailure' => 'No',
+        'strengthTitle' => 'Seguridad de la contraseña:',
+        'hasWeaknesses' => 'Para que tu contraseña sea más segura:',
+        'tooShort' => 'Usa al menos doce caracteres',
+        'addLowerCase' => 'Añade letras minúsculas',
+        'addUpperCase' => 'Añade letras mayúsculas',
+        'addNumbers' => 'Añade números',
+        'addPunctuation' => 'Añade signos de puntuación',
+        'sameAsUsername' => 'Usa una contraseña diferente de tu nombre de usuario',
+        'weak' => 'Débil',
+        'fair' => 'Media',
+        'good' => 'Buena',
+        'strong' => 'Fuerte',
+      ] + $form['pass']['#attached']['drupalSettings']['password'];
+    }
+
+    return $this->authPage(
+      $form,
+      'reset',
+      $english ? 'This recovery link can only be used once.' : 'Este enlace de recuperación solo se puede usar una vez.',
+      $english ? 'en' : 'es',
+      $expires,
+    );
+  }
+
   public function deleteAccount(): Response {
     $language = $this->requestLanguage();
     return $this->authPage($this->formBuilder()->getForm('Drupal\\nelkano_home\\Form\\AccountErasureForm', $language), 'delete', $language === 'en' ? 'Delete your Nelkano account and its server data' : 'Elimina tu cuenta de Nelkano y sus datos del servidor', $language);
@@ -134,55 +182,74 @@ final class AuthController extends ControllerBase {
     return new RedirectResponse('/user/stream');
   }
 
-  private function authPage(array $form, string $mode, string $subtitle, string $language): Response {
+  private function authPage(array $form, string $mode, string $subtitle, string $language, ?string $expires = NULL): Response {
     $module_path = $this->moduleExtensionList->getPath('nelkano_home');
     $template = file_get_contents(DRUPAL_ROOT . '/' . $module_path . '/templates/nelkano-auth-standalone.html.twig');
     $renderer = \Drupal::service('renderer');
     $messages = ['#type' => 'status_messages'];
     $rendered_messages = $renderer->renderRoot($messages);
     $rendered_form = $renderer->renderRoot($form);
+    $reset = $mode === 'reset';
+    $asset_placeholders = $reset ? [
+      'styles' => '<nelkano-reset-styles>',
+      'scripts' => '<nelkano-reset-scripts>',
+      'scripts_bottom' => '<nelkano-reset-scripts-bottom>',
+    ] : [];
     $html = \Drupal::service('twig')->createTemplate($template)->render([
       'mode' => $mode,
+      'asset_placeholders' => $asset_placeholders,
+      'expires' => $expires,
+      'recovery_url' => $language === 'en' ? '/en/user/password' : '/user/password',
       'page_title' => match ($mode) {
         'register' => $language === 'en' ? 'Create account' : 'Crear cuenta',
         'password' => $language === 'en' ? 'Reset password' : 'Recuperar contrasena',
+        'reset' => $language === 'en' ? 'Reset your password' : 'Restablece tu contraseña',
         default => $language === 'en' ? 'Log in' : 'Iniciar sesion',
       },
       'auth_title' => match ($mode) {
         'delete' => $language === 'en' ? 'Delete your account' : 'Elimina tu cuenta',
         'register' => $language === 'en' ? 'Create your Nelkano account' : 'Crea tu cuenta Nelkano',
-        'password' => $language === 'en' ? 'Recover your account' : 'Recupera tu cuenta',
+        'password', 'reset' => $language === 'en' ? 'Recover your account' : 'Recupera tu cuenta',
         default => $language === 'en' ? 'Welcome back' : 'Bienvenido de nuevo',
       },
       'eyebrow' => match ($mode) {
         'register' => $language === 'en' ? 'New account' : 'Nueva cuenta',
         'password' => $language === 'en' ? 'Account access' : 'Acceso a cuenta',
+        'reset' => '',
         default => $language === 'en' ? 'Private area' : 'Area privada',
       },
       'form_kicker' => match ($mode) {
         'register' => $language === 'en' ? 'Start in one minute' : 'Empieza en un minuto',
         'password' => $language === 'en' ? 'Recovery email' : 'Correo de recuperacion',
+        'reset' => '',
         default => $language === 'en' ? 'Access form' : 'Formulario de acceso',
       },
-      'auth_points' => $this->authPoints($mode, $language),
+      'auth_points' => $reset ? [] : $this->authPoints($mode, $language),
       'subtitle' => $subtitle,
       'messages' => $rendered_messages,
       'form' => $rendered_form,
       'base_css_url' => '/' . $module_path . '/css/base.css',
-      'auth_css_url' => '/' . $module_path . '/css/auth.css',
+      'auth_css_url' => '/' . $module_path . '/css/auth.css?v=' . filemtime(DRUPAL_ROOT . '/' . $module_path . '/css/auth.css'),
     ] + $this->chromeContext(
       $module_path,
       $language,
-      $this->alternateAuthUrl($mode, $language),
+      $reset ? '' : $this->alternateAuthUrl($mode, $language),
       $language === 'en' ? 'Espanol' : 'English',
     ));
 
-    return new Response($html, 200, [
+    $headers = [
       'Content-Type' => 'text/html; charset=UTF-8',
       'Cache-Control' => 'no-store, private',
       'X-Content-Type-Options' => 'nosniff',
-      'Referrer-Policy' => 'strict-origin-when-cross-origin',
-    ]);
+      'Referrer-Policy' => $reset ? 'no-referrer' : 'strict-origin-when-cross-origin',
+    ];
+    if ($reset) {
+      $response = new HtmlResponse($html, 200, $headers);
+      $response->getCacheableMetadata()->setCacheMaxAge(0);
+      $response->setAttachments(($form['#attached'] ?? []) + ['html_response_attachment_placeholders' => $asset_placeholders]);
+      return $response;
+    }
+    return new Response($html, 200, $headers);
   }
 
   private function alternateAuthUrl(string $mode, string $language): string {
