@@ -25,16 +25,36 @@ $collector = new AuthenticationCollector();
 $collector->addProvider($oauth, 'oauth', 35, TRUE);
 $collector->addProvider($provider, 'nelkano_report_endpoint', 1000, TRUE);
 $manager = new AuthenticationManager($collector);
-foreach (['nkat_' . str_repeat('a', 64), '1.' . str_repeat('b', 64), 'invalid', 'jwt.with.dots', ''] as $token) {
-  $request = Request::create('/api/nelkano/error-reports', 'POST');
-  if ($token !== '') { $request->headers->set('Authorization', 'Bearer ' . $token); }
-  $original = $request->headers->get('Authorization');
-  $check($manager->applies($request), 'upload uses controller authentication');
-  $check($manager->authenticate($request) === NULL, 'no Drupal identity granted');
-  $check($request->headers->get('Authorization') === $original, 'controller receives the original credential');
+$report_requests = [
+  ['POST', '/api/nelkano/error-reports', ['nkat_' . str_repeat('a', 64), '1.' . str_repeat('b', 64)]],
+  ['POST', '/api/nelkano/v1/error-reports/329/receipt', ['nkr_' . str_repeat('c', 64)]],
+  ['PATCH', '/api/nelkano/v1/error-reports/329/status', ['nkr_' . str_repeat('c', 64)]],
+];
+foreach ($report_requests as [$method, $path, $tokens]) {
+  foreach (array_merge($tokens, ['invalid', 'jwt.with.dots', '']) as $token) {
+    $request = Request::create($path, $method);
+    if ($token !== '') { $request->headers->set('Authorization', 'Bearer ' . $token); }
+    $original = $request->headers->get('Authorization');
+    $check($manager->applies($request), 'report uses controller authentication');
+    $check($manager->authenticate($request) === NULL, 'no Drupal identity granted');
+    $check($request->headers->get('Authorization') === $original, 'controller receives the original credential');
+  }
 }
 $check($oauth->calls === 0, 'OAuth never parses report credentials');
-foreach ([['GET', '/api/nelkano/error-reports'], ['POST', '/api/nelkano/error-reports-other'], ['POST', '/api/nelkano/error-reports/123'], ['GET', '/api/nelkano/v1/error-reports'], ['POST', '/oauth/token'], ['GET', '/jsonapi/node/article'], ['GET', '/admin/nelkano/error-reports']] as [$method, $path]) {
+$other_requests = [
+  ['GET', '/api/nelkano/error-reports'],
+  ['POST', '/api/nelkano/error-reports-other'],
+  ['POST', '/api/nelkano/error-reports/123'],
+  ['GET', '/api/nelkano/v1/error-reports'],
+  ['PATCH', '/api/nelkano/v1/error-reports/329/receipt'],
+  ['POST', '/api/nelkano/v1/error-reports/329/status'],
+  ['POST', '/api/nelkano/v1/error-reports/other/receipt'],
+  ['PATCH', '/api/nelkano/v1/error-reports/329/status/other'],
+  ['POST', '/oauth/token'],
+  ['GET', '/jsonapi/node/article'],
+  ['GET', '/admin/nelkano/error-reports'],
+];
+foreach ($other_requests as [$method, $path]) {
   $request = Request::create($path, $method, [], [], [], ['HTTP_AUTHORIZATION' => 'Bearer oauth-token']);
   $check(!$provider->applies($request), 'unrelated method or route unchanged');
   try { $manager->authenticate($request); throw new LogicException('OAuth should handle this request'); }
